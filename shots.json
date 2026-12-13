@@ -1,0 +1,9 @@
+[
+  {"name": "1-title.jpg","query":"?shot=title&seed=7","scene":"Title screen over the seeded maze, lantern lit, daily-deep hint shown"},
+  {"name": "2-play.jpg", "query": "?shot=play&seed=7",
+   "scene": "Mid-run on the true route to the key: fog of war, HUD, oil gauge, minimap filling"},
+  {"name": "3-gate.jpg", "query": "?shot=gate&seed=7",
+   "scene": "Level 2, brass key in hand, at the open cyan EXIT gate"},
+  {"name": "4-win.jpg", "query": "?shot=win&seed=7",
+   "scene": "Escaped: run time, steps, gems, oil left, map filled and best time"}
+]
