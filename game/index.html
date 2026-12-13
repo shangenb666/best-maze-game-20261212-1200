@@ -1,0 +1,824 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lantern Deep — a maze of keys, fog and one bright way out</title>
+<style>
+  html,body{margin:0;padding:0;background:#070a14;min-height:100%;}
+  body{display:flex;flex-direction:column;align-items:center;justify-content:center;
+       font-family:Georgia,'Times New Roman',serif;color:#e8dfc8;padding:14px 8px;box-sizing:border-box;}
+  canvas{max-width:98vw;height:auto;border:2px solid #3a3f5e;border-radius:10px;
+         box-shadow:0 18px 60px rgba(0,0,0,.75),0 0 90px rgba(255,176,66,.10);background:#0b0f1e;cursor:pointer;}
+  p.hint{margin:10px 0 0;font-size:14px;color:#9aa3c7;letter-spacing:.04em;text-align:center;}
+  p.hint b{color:#ffd98a;font-weight:600;}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1120" height="720"></canvas>
+<p class="hint"><b>WASD / arrows</b> walk &nbsp;·&nbsp; <b>click</b> a corridor to pathfind there &nbsp;·&nbsp;
+<b>Shift</b> hurry (burns oil) &nbsp;·&nbsp; <b>D</b> daily deep &nbsp;·&nbsp; <b>M</b> mute &nbsp;·&nbsp;
+<b>R</b> restart &nbsp;·&nbsp; <b>P</b> pause</p>
+<script>
+'use strict';
+/* ================= Lantern Deep =================
+   A seeded, fog-of-war maze. Find the brass key, dodge the sentry wisps,
+   gather ember-gems, keep your lantern fed with oil from the braziers,
+   race the pale ghost of your best run, and reach the glowing exit
+   portal. The minimap only fills where your light has actually been.
+   Press D on the title screen for the daily deep: one maze per UTC day,
+   the same for everyone who descends that day. */
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const W = 1120, H = 720;
+const VIEW = { x: 16, y: 80, w: 816, h: 624 };      // maze viewport
+const PANEL = { x: 848, y: 80, w: 256, h: 624 };    // minimap / legend panel
+const TILE = 42;
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot');                    // screenshot staging: title|play|gate|win
+
+/* ---------- seeds: fixed (?seed=N), or the daily deep (?daily=1 / D) ---------- */
+function dailySeedFor(date){
+  const stamp = date.getUTCFullYear()*10000 + (date.getUTCMonth()+1)*100 + date.getUTCDate();
+  return (Math.imul(stamp, 2654435761) >>> 0) || 7;
+}
+function dailyLabelFor(date){ return date.toISOString().slice(0,10); }
+const BASE_SEED = (parseInt(params.get('seed') || '7', 10) >>> 0) || 7;
+const START_DAILY = params.get('daily') === '1' && !params.has('seed');
+const SEED0 = START_DAILY ? dailySeedFor(new Date()) : BASE_SEED;
+
+/* ---------- seeded RNG ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);
+  t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function hash2(x,y,s){let h=(x*374761393+y*668265263+s*2246822519)|0;h=Math.imul(h^h>>>13,1274126177);
+  return ((h^h>>>16)>>>0)/4294967296;}
+
+/* ---------- maze generation (recursive backtracker + a few loops) ---------- */
+function genMaze(cols, rows, rng){
+  const gw = cols*2+1, gh = rows*2+1;
+  const g = new Uint8Array(gw*gh).fill(1);           // 1 = wall, 0 = floor
+  const seen = new Uint8Array(cols*rows), stack = [[0,0]];
+  seen[0]=1; g[1*gw+1]=0;
+  const DIRS=[[1,0],[-1,0],[0,1],[0,-1]];
+  while(stack.length){
+    const [cx,cy]=stack[stack.length-1];
+    const opts=DIRS.filter(([dx,dy])=>{const nx=cx+dx,ny=cy+dy;
+      return nx>=0&&ny>=0&&nx<cols&&ny<rows&&!seen[ny*cols+nx];});
+    if(!opts.length){stack.pop();continue;}
+    const [dx,dy]=opts[(rng()*opts.length)|0];
+    g[(cy*2+1+dy)*gw+(cx*2+1+dx)]=0;               // knock the wall between
+    g[((cy+dy)*2+1)*gw+((cx+dx)*2+1)]=0;
+    seen[(cy+dy)*cols+(cx+dx)]=1; stack.push([cx+dx,cy+dy]);
+  }
+  // braid: open ~7% of remaining inner walls so chases have escape loops
+  for(let y=2;y<gh-2;y++)for(let x=2;x<gw-2;x++){
+    if(g[y*gw+x]===1 && rng()<0.07 && ((g[y*gw+x-1]===0&&g[y*gw+x+1]===0)||(g[(y-1)*gw+x]===0&&g[(y+1)*gw+x]===0)))
+      g[y*gw+x]=0;
+  }
+  return {g,gw,gh};
+}
+function bfs(maze,sx,sy){
+  const {g,gw,gh}=maze, dist=new Int32Array(gw*gh).fill(-1), prev=new Int32Array(gw*gh).fill(-1);
+  const q=[sy*gw+sx]; dist[sy*gw+sx]=0;
+  for(let i=0;i<q.length;i++){const c=q[i],cx=c%gw,cy=(c/gw)|0;
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){const nx=cx+dx,ny=cy+dy;
+      if(nx<0||ny<0||nx>=gw||ny>=gh)continue; const n=ny*gw+nx;
+      if(g[n]===0&&dist[n]<0){dist[n]=dist[c]+1;prev[n]=c;q.push(n);}}}
+  return {dist,prev};
+}
+function pathTo(maze,prev,tx,ty){
+  const out=[]; let c=ty*maze.gw+tx; if(prev[c]<0)return out;
+  while(c>=0){out.push([c%maze.gw,(c/maze.gw)|0]); c=prev[c];}
+  return out.reverse();
+}
+
+/* ---------- game state ---------- */
+const S = {
+  screen:'title', level:1, maze:null, explored:null, seed:SEED0,
+  daily:START_DAILY, dailyLabel:START_DAILY?dailyLabelFor(new Date()):'',
+  px:1.5, py:1.5, face:1, lastTile:'', moves:0, time:0, hearts:3,
+  hasKey:false, key:null, exit:null, gems:[], gemsGot:0, sentries:[],
+  oil:100, braziers:[], oilWarned:false,          // lantern oil + refill braziers
+  ghost:[], trail:[], trailT:0,                   // best-run ghost + this run's recording
+  particles:[], clickPath:[], invuln:0, shake:0, msg:'', msgT:0,
+  best:{}, muted:false, paused:false, totalGems:0,
+};
+try{ S.best = JSON.parse(localStorage.getItem('lantern-deep-best')||'{}'); }catch(e){ S.best={}; }
+function ghostKey(seed,lv){ return 'lantern-deep-ghost-'+seed+'-'+lv; }
+function loadGhost(seed,lv){
+  try{
+    const raw = JSON.parse(localStorage.getItem(ghostKey(seed,lv))||'[]');
+    return Array.isArray(raw) ? raw.filter(p=>Array.isArray(p)&&p.length===3) : [];
+  }catch(e){ return []; }
+}
+// How far the lantern reaches right now: a full tank lights 4.6 tiles,
+// an empty one gutters down to 2.4 — never blind, never comfortable.
+function lanternRadius(){ return 2.4 + 2.2*(S.oil/100); }
+
+function levelSpec(lv){
+  return { cols: 9+lv*2, rows: 7+lv*2, gems: 4+lv*2, sentries: Math.min(1+lv,6),
+           braziers: 2+Math.min(lv,3),
+           name: ['The Shallow Dark','Mossbound Halls','The Sunken Stair','Ember Vaults',
+                  'The Drowned Library','Cinder Galleries','The Hollow Crown'][Math.min(lv-1,6)] };
+}
+function startLevel(lv, seed){
+  const spec=levelSpec(lv), rng=mulberry32(seed*2654435761+lv*97);
+  const maze=genMaze(spec.cols,spec.rows,rng);
+  S.level=lv; S.seed=seed; S.maze=maze; S.explored=new Uint8Array(maze.gw*maze.gh);
+  S.px=1.5; S.py=1.5; S.moves=0; S.time=0; S.hearts=3; S.hasKey=false;
+  S.gemsGot=0; S.clickPath=[]; S.particles=[]; S.invuln=0; S.lastTile='1,1'; S.paused=false;
+  S.oil=100; S.oilWarned=false; S.trail=[[0,1.5,1.5]]; S.trailT=0;
+  S.ghost=loadGhost(seed,lv);
+  const {dist}=bfs(maze,1,1);
+  // exit: farthest reachable tile; key: far tile off the direct line (max dist, other quadrant)
+  let exit=[1,1],bestD=-1,key=[1,1],bestK=-1;
+  for(let y=1;y<maze.gh-1;y++)for(let x=1;x<maze.gw-1;x++){
+    const d=dist[y*maze.gw+x]; if(d<0)continue;
+    if(d>bestD){bestD=d;exit=[x,y];}
+  }
+  for(let y=1;y<maze.gh-1;y++)for(let x=1;x<maze.gw-1;x++){
+    const d=dist[y*maze.gw+x]; if(d<bestD*0.45)continue;
+    const spread=Math.abs(x-exit[0])+Math.abs(y-exit[1]);
+    const score=d+spread*1.6+rng()*6;
+    if(score>bestK && !(x===exit[0]&&y===exit[1])){bestK=score;key=[x,y];}
+  }
+  S.exit={x:exit[0],y:exit[1]}; S.key={x:key[0],y:key[1],taken:false};
+  // gems on dead-ends / far tiles
+  const floors=[];
+  for(let y=1;y<maze.gh-1;y++)for(let x=1;x<maze.gw-1;x++)
+    if(maze.g[y*maze.gw+x]===0&&dist[y*maze.gw+x]>6&&!(x===exit[0]&&y===exit[1])&&!(x===key[0]&&y===key[1]))
+      floors.push([x,y,dist[y*maze.gw+x]]);
+  floors.sort((a,b)=>b[2]-a[2]);
+  S.gems=[]; const used=new Set();
+  for(const [x,y] of floors){ if(S.gems.length>=spec.gems)break;
+    if([...used].some(u=>Math.abs(u[0]-x)+Math.abs(u[1]-y)<5))continue;
+    used.add([x,y]); S.gems.push({x,y,taken:false,ph:rng()*6.28}); }
+  // braziers: spread through the middle distances so a careful bearer can
+  // always reach one before the tank runs dry; never on key/exit/gem tiles
+  S.braziers=[];
+  const mid=floors.filter(f=>f[2]>8&&f[2]<bestD*0.92&&
+    !S.gems.some(g=>g.x===f[0]&&g.y===f[1]));
+  for(let i=mid.length-1;i>0;i--){const j=(rng()*(i+1))|0;[mid[i],mid[j]]=[mid[j],mid[i]];}
+  for(const [x,y] of mid){ if(S.braziers.length>=spec.braziers)break;
+    if(S.braziers.some(b=>Math.abs(b.x-x)+Math.abs(b.y-y)<7))continue;
+    S.braziers.push({x,y,cool:0,ph:rng()*6.28}); }
+  // sentries start far from spawn, patrol between random floor tiles
+  S.sentries=[];
+  for(let i=0;i<spec.sentries;i++){
+    const far=floors.filter(f=>f[2]>bestD*0.4);
+    const [sx,sy]=far.length?far[(rng()*far.length)|0]:[maze.gw-2,maze.gh-2];
+    S.sentries.push({x:sx+0.5,y:sy+0.5,path:[],ph:rng()*6.28,speed:1.55+lv*0.12});
+  }
+  reveal(S.px,S.py,lanternRadius());
+  S.msg=S.ghost.length
+    ? 'The pale ghost is your best run. Beat it to the key.'
+    : 'Find the brass key — then the bright way out.';
+  S.msgT=4;
+}
+function reveal(px,py,r){
+  const {gw,gh}=S.maze;
+  for(let y=Math.max(0,Math.floor(py-r));y<Math.min(gh,py+r);y++)
+    for(let x=Math.max(0,Math.floor(px-r));x<Math.min(gw,px+r);x++)
+      if(Math.hypot(x+0.5-px,y+0.5-py)<=r) S.explored[y*gw+x]=1;
+}
+function exploredPct(){
+  let n=0; for(const v of S.explored)n+=v;
+  return Math.round(100*n/S.explored.length);
+}
+
+/* ---------- sound: tiny procedural WebAudio ---------- */
+let AC=null;
+function tone(f0,f1,dur,type,vol){
+  if(S.muted)return;
+  try{
+    AC=AC||new (window.AudioContext||window.webkitAudioContext)();
+    const o=AC.createOscillator(),gn=AC.createGain(),t=AC.currentTime;
+    o.type=type||'sine'; o.frequency.setValueAtTime(f0,t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(30,f1),t+dur);
+    gn.gain.setValueAtTime(vol||0.12,t); gn.gain.exponentialRampToValueAtTime(0.0001,t+dur);
+    o.connect(gn).connect(AC.destination); o.start(t); o.stop(t+dur+0.02);
+  }catch(e){}
+}
+const sfx={
+  step:()=>tone(180+Math.random()*40,120,0.05,'triangle',0.025),
+  gem:()=>{tone(880,1320,0.14,'sine',0.10);setTimeout(()=>tone(1320,1760,0.16,'sine',0.07),60);},
+  key:()=>{[523,659,784].forEach((f,i)=>setTimeout(()=>tone(f,f,0.18,'triangle',0.11),i*90));},
+  hurt:()=>tone(220,55,0.35,'sawtooth',0.14),
+  locked:()=>tone(140,90,0.2,'square',0.07),
+  brazier:()=>{tone(240,720,0.45,'triangle',0.10);setTimeout(()=>tone(480,960,0.35,'sine',0.06),90);},
+  sputter:()=>tone(320,140,0.25,'square',0.05),
+  win:()=>{[523,659,784,1046,1318].forEach((f,i)=>setTimeout(()=>tone(f,f,0.3,'triangle',0.12),i*110));},
+};
+
+/* ---------- input ---------- */
+const keys={};
+function toggleDaily(){
+  S.daily=!S.daily;
+  if(S.daily){ const now=new Date(); S.dailyLabel=dailyLabelFor(now); S.seed=dailySeedFor(now); }
+  else { S.dailyLabel=''; S.seed=BASE_SEED; }
+  startLevel(1,S.seed); S.screen='title';
+  flash(S.daily?'Daily deep '+S.dailyLabel+' — same maze all day.':'Back to seed '+BASE_SEED+'.');
+}
+addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase(); keys[k]=true;
+  if(['arrowup','arrowdown','arrowleft','arrowright',' '].includes(k))e.preventDefault();
+  if(k==='m'){S.muted=!S.muted; flash(S.muted?'Sound off':'Sound on');}
+  if(k==='d'&&S.screen==='title')toggleDaily();
+  if(k==='p'&&S.screen==='play')S.paused=!S.paused;
+  if(k==='r'&&(S.screen==='play'||S.screen==='win')){startLevel(S.level,S.seed);S.screen='play';}
+  if((k==='enter'||k===' ')&&S.screen==='title'){startLevel(1,S.seed);S.screen='play';}
+  else if((k==='enter'||k===' ')&&S.screen==='win'){startLevel(S.level+1,S.seed);S.screen='play';}
+  if(['w','a','s','d','arrowup','arrowdown','arrowleft','arrowright'].includes(k))S.clickPath=[];
+});
+addEventListener('keyup',e=>{keys[e.key.toLowerCase()]=false;});
+function flash(t){S.msg=t;S.msgT=2.2;}
+cv.addEventListener('pointerdown',e=>{
+  const r=cv.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*W/r.width, my=(e.clientY-r.top)*H/r.height;
+  if(S.screen==='title'){startLevel(1,S.seed);S.screen='play';return;}
+  if(S.screen==='win'){startLevel(S.level+1,S.seed);S.screen='play';return;}
+  if(S.screen!=='play'||S.paused)return;
+  const cam=camera();
+  const tx=Math.floor((mx-VIEW.x)/TILE+cam.x), ty=Math.floor((my-VIEW.y)/TILE+cam.y);
+  if(tx<0||ty<0||tx>=S.maze.gw||ty>=S.maze.gh||S.maze.g[ty*S.maze.gw+tx]===1)return;
+  const {prev}=bfs(S.maze,Math.floor(S.px),Math.floor(S.py));
+  const p=pathTo(S.maze,prev,tx,ty);
+  if(p.length>1){S.clickPath=p.slice(1); tone(660,880,0.08,'sine',0.05);}
+});
+
+/* ---------- movement & rules ---------- */
+function solid(x,y){ // circle (r=0.30 tiles) vs wall tiles
+  const r=0.30;
+  for(const [tx,ty] of [[Math.floor(x-r),Math.floor(y-r)],[Math.floor(x+r),Math.floor(y-r)],
+                        [Math.floor(x-r),Math.floor(y+r)],[Math.floor(x+r),Math.floor(y+r)]]){
+    if(tx<0||ty<0||tx>=S.maze.gw||ty>=S.maze.gh||S.maze.g[ty*S.maze.gw+tx]===1){
+      const cx=Math.max(tx,Math.min(x,tx+1)), cy=Math.max(ty,Math.min(y,ty+1));
+      if(Math.hypot(x-cx,y-cy)<r)return true;
+    }
+  }
+  return false;
+}
+function burst(x,y,color,n,spd){
+  for(let i=0;i<n;i++){const a=Math.random()*6.283,s=(0.4+Math.random())*(spd||1.6);
+    S.particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s-0.6,life:0.7+Math.random()*0.6,t:0,color,r:2+Math.random()*3});}
+}
+let stepAcc=0;
+function update(dt){
+  if(S.screen!=='play'||S.paused)return;
+  S.time+=dt; if(S.msgT>0)S.msgT-=dt; if(S.invuln>0)S.invuln-=dt; if(S.shake>0)S.shake-=dt*3;
+  // record this run for the best-run ghost (4 samples a second is plenty)
+  S.trailT+=dt;
+  if(S.trailT>=0.25&&S.trail.length<6000){
+    S.trailT=0;
+    S.trail.push([Math.round(S.time*100)/100,
+                  Math.round(S.px*100)/100, Math.round(S.py*100)/100]);
+  }
+  let dx=0,dy=0;
+  if(keys['a']||keys['arrowleft'])dx-=1; if(keys['d']||keys['arrowright'])dx+=1;
+  if(keys['w']||keys['arrowup'])dy-=1;   if(keys['s']||keys['arrowdown'])dy+=1;
+  if(!dx&&!dy&&S.clickPath.length){
+    const [tx,ty]=S.clickPath[0], gx=tx+0.5-S.px, gy=ty+0.5-S.py, d=Math.hypot(gx,gy);
+    if(d<0.08)S.clickPath.shift(); else {dx=gx/d;dy=gy/d;}
+  }
+  const mag=Math.hypot(dx,dy), hurrying=!!keys['shift']&&mag>0;
+  // lantern oil: a full tank burns ~3 minutes; hurrying burns it faster
+  S.oil=Math.max(0,S.oil-dt*(0.55+(hurrying?0.4:0)));
+  if(S.oil<25&&!S.oilWarned){
+    S.oilWarned=true; sfx.sputter();
+    flash('Your lantern is guttering — find a brazier (orange on the map) to refill.');
+  }
+  if(S.oil<=0&&S.oilWarned!==2){
+    S.oilWarned=2; sfx.sputter();
+    flash('The tank is dry. You can still walk — but only just see. Brazier, quickly.');
+  }
+  if(mag>0){
+    dx/=mag; dy/=mag; if(dx)S.face=dx>0?1:-1;
+    const spd=(keys['shift']?5.6:3.9)*dt;
+    if(!solid(S.px+dx*spd,S.py))S.px+=dx*spd;
+    if(!solid(S.px,S.py+dy*spd))S.py+=dy*spd;
+    stepAcc+=spd; if(stepAcc>0.5){stepAcc=0;sfx.step();}
+    if(Math.random()<0.35)S.particles.push({x:S.px,y:S.py+0.25,vx:(Math.random()-0.5)*0.3,
+      vy:-0.4-Math.random()*0.4,life:0.8,t:0,color:'255,190,90',r:1.6});
+  }
+  const tile=Math.floor(S.px)+','+Math.floor(S.py);
+  if(tile!==S.lastTile){S.lastTile=tile;S.moves++;}
+  reveal(S.px,S.py,lanternRadius());
+  // braziers refill the tank, then need a while to catch again
+  for(const b of S.braziers){
+    if(b.cool>0)b.cool-=dt;
+    if(b.cool<=0&&S.oil<92&&Math.hypot(S.px-(b.x+0.5),S.py-(b.y+0.5))<0.75){
+      S.oil=100; S.oilWarned=false; b.cool=25; sfx.brazier();
+      burst(b.x+0.5,b.y+0.5,'255,160,60',30,2.4);
+      reveal(S.px,S.py,lanternRadius()+1.2);   // the flare shows a little extra
+      flash('Lantern refilled at the brazier. The deep looks bigger already.');
+    }
+  }
+  // pickups
+  if(!S.key.taken&&Math.hypot(S.px-(S.key.x+0.5),S.py-(S.key.y+0.5))<0.55){
+    S.key.taken=true;S.hasKey=true;sfx.key();burst(S.key.x+0.5,S.key.y+0.5,'255,205,80',26,2.2);
+    flash('Brass key in hand — the exit gate will open. Follow the cyan glow on your map.');
+  }
+  for(const g of S.gems) if(!g.taken&&Math.hypot(S.px-(g.x+0.5),S.py-(g.y+0.5))<0.5){
+    g.taken=true;S.gemsGot++;S.totalGems++;sfx.gem();burst(g.x+0.5,g.y+0.5,'255,110,200',16,1.8);
+    S.oil=Math.min(100,S.oil+6);               // ember-gems are mostly oil, honestly
+  }
+  // exit
+  if(Math.hypot(S.px-(S.exit.x+0.5),S.py-(S.exit.y+0.5))<0.5){
+    if(S.hasKey){ winLevel(); return; }
+    else if(S.msgT<=0){ flash('Barred shut. It wants a brass key.'); sfx.locked(); S.msgT=2.4; }
+  }
+  // sentries patrol; touch costs a heart and throws you back to the entrance
+  for(const s of S.sentries){
+    if(!s.path.length){
+      const rng=Math.random;
+      for(let tries=0;tries<12&&!s.path.length;tries++){
+        const tx=1+((rng()*(S.maze.gw-2))|0), ty=1+((rng()*(S.maze.gh-2))|0);
+        if(S.maze.g[ty*S.maze.gw+tx]!==0)continue;
+        const {prev}=bfs(S.maze,Math.floor(s.x),Math.floor(s.y));
+        const p=pathTo(S.maze,prev,tx,ty); if(p.length>4)s.path=p.slice(1);
+      }
+    }
+    if(s.path.length){
+      const [tx,ty]=s.path[0], gx=tx+0.5-s.x, gy=ty+0.5-s.y, d=Math.hypot(gx,gy);
+      if(d<0.07)s.path.shift(); else {s.x+=gx/d*s.speed*dt; s.y+=gy/d*s.speed*dt;}
+    }
+    if(S.invuln<=0&&Math.hypot(S.px-s.x,S.py-s.y)<0.55){
+      S.hearts--; S.invuln=2; S.shake=1; sfx.hurt(); burst(S.px,S.py,'255,80,80',24,2.4);
+      if(S.hearts<=0){ flash('Your lantern gutters out… the deep resets.'); startLevel(S.level,S.seed); return; }
+      else { flash('A sentry wisp drains a heart! Back to the entrance.'); S.px=1.5;S.py=1.5;S.clickPath=[]; }
+    }
+  }
+  for(const p of S.particles){p.t+=dt;p.x+=p.vx*dt;p.y+=p.vy*dt;p.vy-=0.8*dt;}
+  S.particles=S.particles.filter(p=>p.t<p.life);
+}
+function winLevel(){
+  S.screen='win'; sfx.win();
+  burst(S.exit.x+0.5,S.exit.y+0.5,'120,240,255',60,3);
+  S.trail.push([Math.round(S.time*100)/100,S.px,S.py]);
+  const prev=S.best[S.level], isBest=!prev||S.time<prev;
+  if(isBest){S.best[S.level]=S.time;
+    try{localStorage.setItem('lantern-deep-best',JSON.stringify(S.best));}catch(e){}}
+  // a new best (or the first finish on this seed) becomes the ghost to race
+  if(isBest||!S.ghost.length){
+    try{localStorage.setItem(ghostKey(S.seed,S.level),JSON.stringify(S.trail));}catch(e){}
+    S.ghost=S.trail.slice();
+  }
+}
+// where the best-run ghost stands at the current run time (null if none/done)
+function ghostAt(time){
+  const g=S.ghost; if(g.length<2)return null;
+  if(time<=g[0][0])return {x:g[0][1],y:g[0][2]};
+  for(let i=1;i<g.length;i++){
+    if(time<=g[i][0]){
+      const [t0,x0,y0]=g[i-1], [t1,x1,y1]=g[i], f=t1>t0?(time-t0)/(t1-t0):0;
+      return {x:x0+(x1-x0)*f, y:y0+(y1-y0)*f};
+    }
+  }
+  return null;   // the ghost already escaped; you are behind it
+}
+function fmt(t){const m=Math.floor(t/60),s=t-m*60;
+  return m+':'+(s<10?'0':'')+s.toFixed(1);}
+
+/* ---------- rendering ---------- */
+function camera(){
+  const vw=VIEW.w/TILE, vh=VIEW.h/TILE;
+  return { x: Math.max(0,Math.min(S.maze.gw-vw, S.px-vw/2)),
+           y: Math.max(0,Math.min(S.maze.gh-vh, S.py-vh/2)) };
+}
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function draw(now){
+  const t=now/1000;
+  ctx.fillStyle='#070a14'; ctx.fillRect(0,0,W,H);
+  drawHUD(t);
+  // viewport frame
+  ctx.save(); rr(VIEW.x-3,VIEW.y-3,VIEW.w+6,VIEW.h+6,10);
+  ctx.fillStyle='#0b0f1e';ctx.fill();ctx.strokeStyle='#3a3f5e';ctx.lineWidth=2;ctx.stroke();
+  ctx.beginPath();ctx.rect(VIEW.x,VIEW.y,VIEW.w,VIEW.h);ctx.clip();
+  const cam=camera();
+  const shx=S.shake>0?(Math.random()-0.5)*8*S.shake:0, shy=S.shake>0?(Math.random()-0.5)*8*S.shake:0;
+  const ox=VIEW.x-cam.x*TILE+shx, oy=VIEW.y-cam.y*TILE+shy;
+  const x0=Math.max(0,Math.floor(cam.x)), x1=Math.min(S.maze.gw-1,Math.ceil(cam.x+VIEW.w/TILE));
+  const y0=Math.max(0,Math.floor(cam.y)), y1=Math.min(S.maze.gh-1,Math.ceil(cam.y+VIEW.h/TILE));
+  for(let y=y0;y<=y1;y++)for(let x=x0;x<=x1;x++) drawTile(x,y,ox+x*TILE,oy+y*TILE,t);
+  if(S.clickPath.length){ // dotted pathfind trail
+    ctx.fillStyle='rgba(255,217,138,.75)';
+    for(const [tx,ty] of S.clickPath){ctx.beginPath();
+      ctx.arc(ox+(tx+0.5)*TILE,oy+(ty+0.5)*TILE,3.2,0,6.283);ctx.fill();}
+  }
+  drawBraziers(ox,oy,t);
+  drawExit(ox,oy,t); drawItems(ox,oy,t);
+  drawGhost(ox,oy,t);
+  for(const s of S.sentries) drawSentry(s,ox,oy,t);
+  drawPlayer(ox,oy,t);
+  for(const p of S.particles){ctx.fillStyle=`rgba(${p.color},${1-p.t/p.life})`;
+    ctx.beginPath();ctx.arc(ox+p.x*TILE,oy+p.y*TILE,p.r,0,6.283);ctx.fill();}
+  // fog of war: darkness with a lantern hole; the hole shrinks as oil burns
+  const flick=1+Math.sin(t*9.3)*0.02+Math.sin(t*23.7)*0.015;
+  const px=ox+S.px*TILE, py=oy+S.py*TILE, R=TILE*(3.4+2.5*(S.oil/100))*flick;
+  const grad=ctx.createRadialGradient(px,py,R*0.25,px,py,R);
+  grad.addColorStop(0,'rgba(4,6,16,0)'); grad.addColorStop(0.5,'rgba(4,6,16,.16)');
+  grad.addColorStop(0.82,'rgba(3,5,13,.62)'); grad.addColorStop(1,'rgba(3,5,13,.88)');
+  ctx.fillStyle=grad; ctx.fillRect(VIEW.x,VIEW.y,VIEW.w,VIEW.h);
+  // warm lantern bloom, dimmer on a dry tank
+  const bloom=ctx.createRadialGradient(px,py,4,px,py,R*0.8);
+  bloom.addColorStop(0,`rgba(255,190,90,${0.08+0.12*(S.oil/100)})`);
+  bloom.addColorStop(1,'rgba(255,190,90,0)');
+  ctx.fillStyle=bloom; ctx.fillRect(VIEW.x,VIEW.y,VIEW.w,VIEW.h);
+  // once seen, the way out (and the key) keep a label through the fog:
+  // you remember where they are even when your lantern has moved on.
+  const onScreen=(tx,ty)=>{const sx=ox+(tx+0.5)*TILE,sy=oy+(ty+0.5)*TILE;
+    return sx>VIEW.x+66&&sx<VIEW.x+VIEW.w-66&&sy>VIEW.y+40&&sy<VIEW.y+VIEW.h-26;};
+  if(S.explored[S.exit.y*S.maze.gw+S.exit.x]&&onScreen(S.exit.x,S.exit.y)){
+    drawExit(ox,oy,t); // the portal's own light cuts the fog once you know it
+  }
+  if(!S.key.taken&&S.explored[S.key.y*S.maze.gw+S.key.x]&&onScreen(S.key.x,S.key.y))
+    label(ox+(S.key.x+0.5)*TILE,oy+(S.key.y+0.5)*TILE-30,'BRASS KEY','#ffd98a');
+  ctx.restore();
+  drawPanel(t);
+  if(S.msgT>0&&S.screen==='play'){
+    ctx.font='600 17px Georgia,serif'; ctx.textAlign='center';
+    const w=ctx.measureText(S.msg).width+36;
+    rr(W/2-w/2-70,H-52,w,34,17); ctx.fillStyle='rgba(10,13,28,.88)';ctx.fill();
+    ctx.strokeStyle='rgba(255,205,110,.5)';ctx.lineWidth=1;ctx.stroke();
+    ctx.fillStyle='#ffe3a3'; ctx.fillText(S.msg,W/2-70,H-30);
+  }
+  if(S.paused) overlay('Paused','Press P to keep walking.');
+  if(S.screen==='title') drawTitle(t);
+  if(S.screen==='win') drawWin(t);
+}
+function drawTile(x,y,sx,sy,t){
+  const wall=S.maze.g[y*S.maze.gw+x]===1, seen=S.explored[y*S.maze.gw+x];
+  const h=hash2(x,y,S.seed+S.level*31);
+  if(!wall){
+    ctx.fillStyle=(x+y)%2?'#2a3157':'#313a63'; ctx.fillRect(sx,sy,TILE,TILE);
+    ctx.fillStyle='rgba(255,255,255,.045)';
+    ctx.fillRect(sx+4+h*30,sy+5+hash2(y,x,9)*30,2.4,2.4);
+    if(h>0.86){ctx.strokeStyle='rgba(120,200,160,.35)';ctx.lineWidth=1.6; // moss tuft
+      ctx.beginPath();ctx.moveTo(sx+8+h*20,sy+TILE-6);ctx.lineTo(sx+5+h*20,sy+TILE-15);
+      ctx.moveTo(sx+13+h*20,sy+TILE-6);ctx.lineTo(sx+16+h*20,sy+TILE-14);ctx.stroke();}
+    return;
+  }
+  // stone wall block with bevel, brick seams and a crack
+  const base=seen?`rgb(${86+h*20},${92+h*18},${138+h*24})`:'#1a1f3a';
+  ctx.fillStyle=base; rr(sx+1.5,sy+1.5,TILE-3,TILE-3,6); ctx.fill();
+  ctx.fillStyle='rgba(255,255,255,.10)'; rr(sx+3,sy+3,TILE-6,7,4); ctx.fill();
+  ctx.fillStyle='rgba(0,0,0,.30)'; rr(sx+3,sy+TILE-9,TILE-6,6,3); ctx.fill();
+  ctx.strokeStyle='rgba(0,0,0,.35)';ctx.lineWidth=1.4;
+  ctx.beginPath();ctx.moveTo(sx+4,sy+TILE/2);ctx.lineTo(sx+TILE-4,sy+TILE/2);
+  ctx.moveTo(sx+TILE*(h<0.5?0.34:0.66),sy+4);ctx.lineTo(sx+TILE*(h<0.5?0.34:0.66),sy+TILE/2);
+  ctx.moveTo(sx+TILE*(h<0.5?0.66:0.34),sy+TILE/2);ctx.lineTo(sx+TILE*(h<0.5?0.66:0.34),sy+TILE-4);ctx.stroke();
+  if(h>0.8){ctx.strokeStyle='rgba(0,0,0,.5)';ctx.beginPath();
+    ctx.moveTo(sx+10+h*14,sy+6);ctx.lineTo(sx+16+h*10,sy+18);ctx.lineTo(sx+11+h*12,sy+30);ctx.stroke();}
+}
+function drawBraziers(ox,oy,t){
+  for(const b of S.braziers){
+    const x=ox+(b.x+0.5)*TILE, y=oy+(b.y+0.5)*TILE;
+    const lit=b.cool<=0;
+    if(lit){ // firelight pool
+      const fl=1+Math.sin(t*11+b.ph)*0.10+Math.sin(t*27+b.ph*2)*0.05;
+      const g=ctx.createRadialGradient(x,y,2,x,y,TILE*1.05*fl);
+      g.addColorStop(0,'rgba(255,190,90,.55)');g.addColorStop(0.5,'rgba(255,120,40,.22)');
+      g.addColorStop(1,'rgba(255,120,40,0)');
+      ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,TILE*1.05*fl,0,6.283);ctx.fill();
+    }
+    // iron tripod + bowl
+    ctx.strokeStyle='#2c2c38';ctx.lineWidth=3;ctx.lineCap='round';
+    ctx.beginPath();ctx.moveTo(x-9,y+14);ctx.lineTo(x-3,y+2);
+    ctx.moveTo(x+9,y+14);ctx.lineTo(x+3,y+2);ctx.moveTo(x,y+15);ctx.lineTo(x,y+3);ctx.stroke();
+    ctx.fillStyle='#3d3d4d';ctx.beginPath();
+    ctx.moveTo(x-14,y-2);ctx.quadraticCurveTo(x,y+10,x+14,y-2);
+    ctx.quadraticCurveTo(x,y+3,x-14,y-2);ctx.fill();
+    ctx.fillStyle=lit?'#ff9a3c':'#5a3a28';
+    ctx.beginPath();ctx.ellipse(x,y-2,12,3.6,0,0,6.283);ctx.fill();
+    if(lit){ // layered flame, leaning with its own flicker
+      const lean=Math.sin(t*7+b.ph)*2.4, fh=17+Math.sin(t*13+b.ph)*3;
+      ctx.fillStyle='rgba(255,120,40,.9)';ctx.beginPath();
+      ctx.moveTo(x-7,y-3);ctx.quadraticCurveTo(x-6,y-3-fh*0.6,x+lean,y-3-fh);
+      ctx.quadraticCurveTo(x+6,y-3-fh*0.6,x+7,y-3);ctx.closePath();ctx.fill();
+      ctx.fillStyle='rgba(255,215,120,.95)';ctx.beginPath();
+      ctx.moveTo(x-3.6,y-3);ctx.quadraticCurveTo(x-3,y-3-fh*0.4,x+lean*0.7,y-3-fh*0.66);
+      ctx.quadraticCurveTo(x+3,y-3-fh*0.4,x+3.6,y-3);ctx.closePath();ctx.fill();
+      label(x,y-34,'BRAZIER · OIL','#ffb26b');
+    }else{ // cooling embers: it will catch again, just not yet
+      ctx.fillStyle='rgba(255,90,40,.55)';
+      ctx.beginPath();ctx.arc(x-4,y-3,2,0,6.283);ctx.arc(x+3,y-4,1.6,0,6.283);ctx.fill();
+    }
+  }
+}
+function drawGhost(ox,oy,t){
+  if(S.screen!=='play')return;
+  const pos=ghostAt(S.time); if(!pos)return;
+  // the ghost's own footprints so far, fading behind it
+  ctx.fillStyle='rgba(174,243,255,.30)';
+  for(const [gt,gx,gy] of S.ghost){
+    if(gt>S.time)break;
+    if(Math.round(gt*4)%3!==0)continue;
+    ctx.beginPath();ctx.arc(ox+gx*TILE,oy+gy*TILE,2.4,0,6.283);ctx.fill();
+  }
+  // a pale echo of the bearer, lantern and all, half a step out of phase
+  const x=ox+pos.x*TILE, y=oy+pos.y*TILE+Math.sin(t*4)*1.5;
+  const g=ctx.createRadialGradient(x,y,1,x,y,26);
+  g.addColorStop(0,'rgba(190,240,255,.45)');g.addColorStop(1,'rgba(190,240,255,0)');
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,26,0,6.283);ctx.fill();
+  ctx.fillStyle='rgba(200,235,250,.55)';ctx.beginPath();
+  ctx.moveTo(x,y-17);ctx.quadraticCurveTo(x+13,y-7,x+11,y+15);
+  ctx.quadraticCurveTo(x,y+18,x-11,y+15);ctx.quadraticCurveTo(x-13,y-7,x,y-17);ctx.fill();
+  ctx.fillStyle='rgba(240,252,255,.8)';ctx.beginPath();ctx.arc(x,y-10,7,0,6.283);ctx.fill();
+  ctx.fillStyle='rgba(255,233,168,.85)';rr(x+12,y-2,7,10,2);ctx.fill();
+}
+function drawExit(ox,oy,t){
+  const ex=ox+(S.exit.x+0.5)*TILE, ey=oy+(S.exit.y+0.5)*TILE;
+  const pulse=1+Math.sin(t*3.2)*0.08;
+  const g=ctx.createRadialGradient(ex,ey,2,ex,ey,TILE*1.15*pulse);
+  g.addColorStop(0,'rgba(190,250,255,.95)');g.addColorStop(0.45,'rgba(70,210,240,.55)');
+  g.addColorStop(1,'rgba(70,210,240,0)');
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(ex,ey,TILE*1.15*pulse,0,6.283);ctx.fill();
+  ctx.save();ctx.translate(ex,ey);ctx.rotate(t*0.9);
+  ctx.strokeStyle='rgba(220,255,255,.9)';ctx.lineWidth=3;
+  for(let i=0;i<3;i++){ctx.beginPath();ctx.arc(0,0,TILE*0.34,i*2.1,i*2.1+1.5);ctx.stroke();}
+  ctx.restore();
+  if(!S.hasKey){ // barred gate over the portal
+    ctx.strokeStyle='#c9973f';ctx.lineWidth=4.5;ctx.lineCap='round';
+    for(let i=-1;i<=1;i++){ctx.beginPath();
+      ctx.moveTo(ex+i*TILE*0.3,ey-TILE*0.46);ctx.lineTo(ex+i*TILE*0.3,ey+TILE*0.46);ctx.stroke();}
+    ctx.beginPath();ctx.moveTo(ex-TILE*0.46,ey);ctx.lineTo(ex+TILE*0.46,ey);ctx.stroke();
+    ctx.fillStyle='#8a5f1d';rr(ex-8,ey-10,16,20,4);ctx.fill();
+    ctx.fillStyle='#ffd98a';ctx.beginPath();ctx.arc(ex,ey-2,3.4,0,6.283);ctx.fill();
+    ctx.fillRect(ex-1.6,ey-2,3.2,7);
+  }
+  label(ex,ey-TILE*0.72,S.hasKey?'✦ EXIT — OPEN ✦':'EXIT · LOCKED',S.hasKey?'#aef3ff':'#ffd98a');
+}
+function label(x,y,text,color){
+  ctx.font='700 13px Georgia,serif';ctx.textAlign='center';
+  const w=ctx.measureText(text).width+16;
+  rr(x-w/2,y-13,w,20,10);ctx.fillStyle='rgba(8,10,22,.82)';ctx.fill();
+  ctx.strokeStyle=color;ctx.lineWidth=1;ctx.stroke();
+  ctx.fillStyle=color;ctx.fillText(text,x,y+2);
+}
+function drawItems(ox,oy,t){
+  for(const g of S.gems){ if(g.taken)continue;
+    const x=ox+(g.x+0.5)*TILE, y=oy+(g.y+0.5)*TILE+Math.sin(t*2.6+g.ph)*3;
+    const gl=ctx.createRadialGradient(x,y,1,x,y,20);
+    gl.addColorStop(0,'rgba(255,140,215,.8)');gl.addColorStop(1,'rgba(255,140,215,0)');
+    ctx.fillStyle=gl;ctx.beginPath();ctx.arc(x,y,20,0,6.283);ctx.fill();
+    ctx.fillStyle='#ff6ec7';ctx.beginPath();
+    ctx.moveTo(x,y-11);ctx.lineTo(x+8,y);ctx.lineTo(x,y+11);ctx.lineTo(x-8,y);ctx.closePath();ctx.fill();
+    ctx.fillStyle='rgba(255,255,255,.85)';ctx.beginPath();
+    ctx.moveTo(x,y-11);ctx.lineTo(x+8,y);ctx.lineTo(x,y);ctx.closePath();ctx.fill();
+  }
+  if(!S.key.taken){
+    const x=ox+(S.key.x+0.5)*TILE, y=oy+(S.key.y+0.5)*TILE+Math.sin(t*2.2)*3;
+    const gl=ctx.createRadialGradient(x,y,1,x,y,26);
+    gl.addColorStop(0,'rgba(255,205,80,.85)');gl.addColorStop(1,'rgba(255,205,80,0)');
+    ctx.fillStyle=gl;ctx.beginPath();ctx.arc(x,y,26,0,6.283);ctx.fill();
+    ctx.strokeStyle='#ffcf5e';ctx.lineWidth=4.5;ctx.lineCap='round';
+    ctx.beginPath();ctx.arc(x-7,y-5,6.5,0,6.283);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(x-2,y);ctx.lineTo(x+13,y+13);
+    ctx.moveTo(x+8,y+8);ctx.lineTo(x+13,y+4);ctx.moveTo(x+12,y+12);ctx.lineTo(x+17,y+8);ctx.stroke();
+    label(x,y-30,'BRASS KEY','#ffd98a');
+  }
+}
+function drawSentry(s,ox,oy,t){
+  const x=ox+s.x*TILE, y=oy+s.y*TILE+Math.sin(t*3.4+s.ph)*3;
+  const g=ctx.createRadialGradient(x,y,1,x,y,30);
+  g.addColorStop(0,'rgba(255,90,90,.75)');g.addColorStop(1,'rgba(255,90,90,0)');
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(x,y,30,0,6.283);ctx.fill();
+  ctx.fillStyle='rgba(70,16,28,.92)';ctx.beginPath();
+  ctx.arc(x,y-2,13,Math.PI,0);
+  for(let i=0;i<=4;i++)ctx.lineTo(x+13-i*6.5,y+13+((i%2)?-5:2)+Math.sin(t*7+s.ph+i)*2);
+  ctx.closePath();ctx.fill();
+  ctx.fillStyle='#ffdf6b';
+  ctx.beginPath();ctx.arc(x-4.5,y-3,2.6,0,6.283);ctx.arc(x+4.5,y-3,2.6,0,6.283);ctx.fill();
+  ctx.fillStyle='#1a0505';
+  ctx.beginPath();ctx.arc(x-4.5,y-3,1.2,0,6.283);ctx.arc(x+4.5,y-3,1.2,0,6.283);ctx.fill();
+}
+function drawPlayer(ox,oy,t){
+  if(S.invuln>0&&Math.floor(t*10)%2===0)return;   // hurt blink
+  const x=ox+S.px*TILE, y=oy+S.py*TILE;
+  ctx.fillStyle='rgba(0,0,0,.4)';ctx.beginPath();ctx.ellipse(x,y+15,13,5,0,0,6.283);ctx.fill();
+  // cloak
+  const cg=ctx.createLinearGradient(x,y-18,x,y+17);
+  cg.addColorStop(0,'#2e8f86');cg.addColorStop(1,'#14524e');
+  ctx.fillStyle=cg;ctx.beginPath();
+  ctx.moveTo(x,y-19);ctx.quadraticCurveTo(x+15,y-8,x+13,y+16);
+  ctx.quadraticCurveTo(x,y+20,x-13,y+16);ctx.quadraticCurveTo(x-15,y-8,x,y-19);ctx.fill();
+  ctx.strokeStyle='rgba(255,217,138,.55)';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(x-13,y+15);ctx.quadraticCurveTo(x,y+19,x+13,y+15);ctx.stroke();
+  // face + hood
+  ctx.fillStyle='#f2c99a';ctx.beginPath();ctx.arc(x,y-11,8,0,6.283);ctx.fill();
+  ctx.strokeStyle='#0f3d3a';ctx.lineWidth=5;ctx.beginPath();ctx.arc(x,y-12,9.5,Math.PI*0.95,Math.PI*2.05);ctx.stroke();
+  ctx.fillStyle='#26303a';
+  ctx.beginPath();ctx.arc(x-3+S.face*1.6,y-11,1.5,0,6.283);ctx.arc(x+3+S.face*1.6,y-11,1.5,0,6.283);ctx.fill();
+  // lantern in hand; its glass dims as the oil runs down
+  const lx=x+S.face*17, ly=y+3+Math.sin(t*5)*1.6;
+  ctx.strokeStyle='#8a5f1d';ctx.lineWidth=2.4;
+  ctx.beginPath();ctx.moveTo(x+S.face*9,y+1);ctx.lineTo(lx,ly-8);ctx.stroke();
+  const lg=ctx.createRadialGradient(lx,ly,1,lx,ly,22);
+  lg.addColorStop(0,`rgba(255,225,150,${0.45+0.5*(S.oil/100)})`);lg.addColorStop(1,'rgba(255,180,70,0)');
+  ctx.fillStyle=lg;ctx.beginPath();ctx.arc(lx,ly,22,0,6.283);ctx.fill();
+  ctx.fillStyle='#3a2c14';rr(lx-5.5,ly-8,11,16,3);ctx.fill();
+  ctx.fillStyle=S.oil<25?'#c98a4a':'#ffe9a8';rr(lx-3.5,ly-5,7,10,2);ctx.fill();
+}
+
+function drawHUD(t){
+  ctx.textAlign='left';ctx.fillStyle='#ffd98a';
+  ctx.font='700 30px Georgia,serif';ctx.fillText('🏮 Lantern Deep',16,42);
+  ctx.font='italic 15px Georgia,serif';ctx.fillStyle=S.daily?'#aef3ff':'#9aa3c7';
+  ctx.fillText(S.daily
+    ? 'Daily deep · '+S.dailyLabel+' · level '+S.level
+    : 'Level '+S.level+' · '+levelSpec(S.level).name,252,42);
+  const items=[
+    ['TIME',fmt(S.time)],['MOVES',String(S.moves)],
+    ['◆ GEMS',S.gemsGot+' / '+S.gems.length],
+    ['KEY',S.hasKey?'in hand ✓':'not found'],
+    ['MAPPED',exploredPct()+'%'],
+    ['★ BEST',S.best[S.level]?fmt(S.best[S.level]):'—'],
+  ];
+  let x=472; const colW=[86,76,82,116,88,76]; let ci=0;
+  for(const [k,v] of items){
+    ctx.font='700 11px Georgia,serif';ctx.fillStyle='#8b93b8';ctx.fillText(k,x,26);
+    ctx.font='700 19px Georgia,serif';
+    ctx.fillStyle=(k.includes('KEY')&&S.hasKey)?'#aef3ff':'#f3ead2';
+    ctx.fillText(v,x,50); x+=colW[ci++];
+  }
+  ctx.font='19px Georgia,serif';ctx.textAlign='right';
+  ctx.fillText('♥'.repeat(S.hearts)+'♡'.repeat(Math.max(0,3-S.hearts)),W-16,34);
+  ctx.font='12px Georgia,serif';ctx.fillStyle='#8b93b8';
+  ctx.fillText(S.muted?'muted (M)':'sound on (M)',W-16,54);ctx.textAlign='left';
+}
+function drawPanel(t){
+  rr(PANEL.x-3,PANEL.y-3,PANEL.w+6,PANEL.h+6,10);
+  ctx.fillStyle='#0d1124';ctx.fill();ctx.strokeStyle='#3a3f5e';ctx.lineWidth=2;ctx.stroke();
+  ctx.fillStyle='#ffd98a';ctx.font='700 17px Georgia,serif';ctx.textAlign='left';
+  ctx.fillText('Map of the Deep',PANEL.x+14,PANEL.y+28);
+  ctx.font='italic 12.5px Georgia,serif';ctx.fillStyle='#9aa3c7';
+  ctx.fillText('It fills only where your lantern has been.',PANEL.x+14,PANEL.y+48);
+  // minimap: explored cells only
+  const {gw,gh}=S.maze, cell=Math.min((PANEL.w-28)/gw,(PANEL.h-300)/gh);
+  const mw=gw*cell, mh=gh*cell, mx=PANEL.x+(PANEL.w-mw)/2, my=PANEL.y+62;
+  ctx.fillStyle='#05070f';rr(mx-5,my-5,mw+10,mh+10,7);ctx.fill();
+  ctx.strokeStyle='#2c3152';ctx.lineWidth=1;ctx.stroke();
+  for(let y=0;y<gh;y++)for(let x=0;x<gw;x++){
+    if(!S.explored[y*gw+x])continue;
+    ctx.fillStyle=S.maze.g[y*gw+x]===1?'#454e7d':'#232a4a';
+    ctx.fillRect(mx+x*cell,my+y*cell,Math.max(1,cell-0.4),Math.max(1,cell-0.4));
+  }
+  const dot=(tx,ty,color,r)=>{ctx.fillStyle=color;ctx.beginPath();
+    ctx.arc(mx+(tx+0.5)*cell,my+(ty+0.5)*cell,r,0,6.283);ctx.fill();};
+  for(const g of S.gems)if(!g.taken&&S.explored[g.y*gw+g.x])dot(g.x,g.y,'#ff6ec7',2.6);
+  for(const b of S.braziers)if(S.explored[b.y*gw+b.x])
+    dot(b.x,b.y,b.cool<=0?'#ff9a3c':'#7a4a2a',3.4);
+  if(!S.key.taken&&S.explored[S.key.y*gw+S.key.x])dot(S.key.x,S.key.y,'#ffcf5e',4);
+  if(S.explored[S.exit.y*gw+S.exit.x]){
+    const p=4+Math.sin(t*4)*1.4; dot(S.exit.x,S.exit.y,'#7ce7f7',p);
+    ctx.strokeStyle='rgba(124,231,247,.7)';ctx.beginPath();
+    ctx.arc(mx+(S.exit.x+0.5)*cell,my+(S.exit.y+0.5)*cell,p+4,0,6.283);ctx.stroke();
+  }
+  const ghost=ghostAt(S.time);
+  if(ghost&&S.screen==='play')dot(Math.floor(ghost.x),Math.floor(ghost.y),'rgba(174,243,255,.8)',3.2);
+  dot(Math.floor(S.px),Math.floor(S.py),'#ffe9a8',4.2);
+  ctx.strokeStyle='#fff3d0';ctx.lineWidth=1.4;ctx.beginPath();
+  ctx.arc(mx+S.px*cell,my+S.py*cell,7,0,6.283);ctx.stroke();
+  // objective + legend
+  let ly=my+mh+32;
+  ctx.fillStyle='#f3ead2';ctx.font='700 14.5px Georgia,serif';
+  ctx.fillText(S.hasKey?'Objective: reach the cyan EXIT ✦':'Objective: find the brass key',PANEL.x+14,ly); ly+=24;
+  const legend=[['#ffe9a8','you, with the lantern'],['#ffcf5e','brass key (opens the gate)'],
+    ['#7ce7f7','exit portal — the way out'],['#ff6ec7','ember-gem (+oil, optional)'],
+    ['#ff9a3c','brazier — refills lantern oil'],['#aef3ff','ghost of your best run'],
+    ['#ff5a5a','sentry wisp — costs a heart']];
+  ctx.font='13.5px Georgia,serif';
+  for(const [c,txt] of legend){
+    ctx.fillStyle=c;ctx.beginPath();ctx.arc(PANEL.x+20,ly-4,4.5,0,6.283);ctx.fill();
+    ctx.fillStyle='#c9cfe6';ctx.fillText(txt,PANEL.x+34,ly); ly+=20;
+  }
+  ly+=6;ctx.fillStyle='#8b93b8';ctx.font='13px Georgia,serif';
+  for(const line of ['WASD / arrows — walk','Click a corridor — pathfind','Shift — hurry (burns oil)',
+                     'R — restart · P — pause · M — mute','D on title — daily deep',
+                     'Same seed, same maze. Deeper =','bigger, darker, more wisps.']){
+    if(ly>PANEL.y+PANEL.h-58)break;
+    ctx.fillText(line,PANEL.x+14,ly); ly+=18;
+  }
+  // lantern oil gauge, pinned to the panel foot
+  const oy=PANEL.y+PANEL.h-40;
+  ctx.fillStyle=S.oil<25?'#ff9a7a':'#ffd98a';ctx.font='700 13px Georgia,serif';
+  ctx.fillText('🪔 Lantern oil '+Math.round(S.oil)+'%',PANEL.x+14,oy);
+  ctx.fillStyle='#8b93b8';ctx.font='11.5px Georgia,serif';ctx.textAlign='right';
+  ctx.fillText(S.oil<25?'find a brazier!':'braziers refill it',PANEL.x+PANEL.w-14,oy);
+  ctx.textAlign='left';
+  rr(PANEL.x+14,oy+7,PANEL.w-28,10,5);ctx.fillStyle='#1c2140';ctx.fill();
+  const frac=Math.max(0,Math.min(1,S.oil/100));
+  if(frac>0){
+    const og=ctx.createLinearGradient(PANEL.x+14,0,PANEL.x+PANEL.w-14,0);
+    og.addColorStop(0,S.oil<25?'#c94f2a':'#c97a2a');
+    og.addColorStop(1,S.oil<25?'#ff7a4a':'#ffcf5e');
+    rr(PANEL.x+14,oy+7,(PANEL.w-28)*frac,10,5);ctx.fillStyle=og;ctx.fill();
+  }
+  ctx.strokeStyle='#3a3f5e';ctx.lineWidth=1;
+  rr(PANEL.x+14,oy+7,PANEL.w-28,10,5);ctx.stroke();
+}
+function overlay(title,sub){
+  ctx.fillStyle='rgba(5,7,15,.72)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';ctx.fillStyle='#ffd98a';ctx.font='700 54px Georgia,serif';
+  ctx.fillText(title,W/2,H/2-10);
+  ctx.fillStyle='#e8dfc8';ctx.font='19px Georgia,serif';ctx.fillText(sub,W/2,H/2+32);
+}
+function drawTitle(t){
+  ctx.fillStyle='rgba(5,7,15,.66)';ctx.fillRect(VIEW.x,VIEW.y,VIEW.w,VIEW.h);
+  const cx=VIEW.x+VIEW.w/2;
+  ctx.textAlign='center';
+  ctx.font='64px Georgia,serif';ctx.fillText('🏮',cx,VIEW.y+150+Math.sin(t*2)*4);
+  ctx.fillStyle='#ffd98a';ctx.font='700 68px Georgia,serif';
+  ctx.shadowColor='rgba(255,176,66,.65)';ctx.shadowBlur=26;
+  ctx.fillText('Lantern Deep',cx,VIEW.y+228);ctx.shadowBlur=0;
+  ctx.fillStyle='#e8dfc8';ctx.font='italic 20px Georgia,serif';
+  ctx.fillText('A seeded maze in the dark. One brass key, one bright way out.',cx,VIEW.y+266);
+  ctx.font='17.5px Georgia,serif';ctx.fillStyle='#c9cfe6';
+  const lines=['Your lantern lights a few steps; the map fills only where you walk.',
+    'Grab the brass key to unbar the cyan EXIT portal.',
+    'Oil burns down as you go — refill at the orange braziers.',
+    'Ember-gems are optional. Sentry wisps cost a heart — you have three.',
+    'Every run is timed and counted; your best run returns as a ghost.'];
+  lines.forEach((l,i)=>ctx.fillText(l,cx,VIEW.y+308+i*29));
+  const pulse=0.75+Math.sin(t*3.4)*0.25;
+  ctx.fillStyle=`rgba(255,217,138,${pulse})`;ctx.font='700 24px Georgia,serif';
+  ctx.fillText('Press ENTER or click to descend',cx,VIEW.y+478);
+  ctx.fillStyle=S.daily?'#aef3ff':'#8b93b8';ctx.font='15px Georgia,serif';
+  ctx.fillText(S.daily
+    ? 'Daily deep '+S.dailyLabel+' — one maze for everyone today · D for seed '+BASE_SEED
+    : 'WASD / arrows walk · click pathfinds · Shift hurries · D daily deep · M mutes',
+    cx,VIEW.y+514);
+}
+function drawWin(t){
+  ctx.fillStyle='rgba(5,10,16,.74)';ctx.fillRect(VIEW.x,VIEW.y,VIEW.w,VIEW.h);
+  const cx=VIEW.x+VIEW.w/2; ctx.textAlign='center';
+  ctx.font='58px Georgia,serif';ctx.fillText('✦',cx,VIEW.y+132);
+  ctx.fillStyle='#aef3ff';ctx.font='700 52px Georgia,serif';
+  ctx.shadowColor='rgba(124,231,247,.7)';ctx.shadowBlur=24;
+  ctx.fillText('You found the way out!',cx,VIEW.y+198);ctx.shadowBlur=0;
+  ctx.fillStyle='#e8dfc8';ctx.font='italic 19px Georgia,serif';
+  ctx.fillText((S.daily?'Daily deep '+S.dailyLabel+' · ':'')+
+    'Level '+S.level+' · '+levelSpec(S.level).name+' — escaped',cx,VIEW.y+234);
+  const rows=[['Run time',fmt(S.time)],['Steps counted',String(S.moves)],
+    ['◆  Ember-gems',S.gemsGot+' / '+S.gems.length],['♥  Hearts left',String(S.hearts)],
+    ['🪔  Lantern oil left',Math.round(S.oil)+'%'],
+    ['Map filled',exploredPct()+'%'],['★  Best time',fmt(S.best[S.level]||S.time)]];
+  ctx.font='20px Georgia,serif';
+  rows.forEach(([k,v],i)=>{
+    ctx.textAlign='right';ctx.fillStyle='#9aa3c7';ctx.fillText(k,cx-18,VIEW.y+286+i*34);
+    ctx.textAlign='left';ctx.fillStyle='#ffe3a3';ctx.fillText(v,cx+18,VIEW.y+286+i*34);
+  });
+  ctx.textAlign='center';
+  const pulse=0.75+Math.sin(t*3.4)*0.25;
+  ctx.fillStyle=`rgba(174,243,255,${pulse})`;ctx.font='700 23px Georgia,serif';
+  ctx.fillText('Press ENTER for level '+(S.level+1)+' — bigger and darker',cx,VIEW.y+556);
+}
+
+/* ---------- screenshot staging (?shot=title|play|gate|win) ----------
+   Real rules, real renderer: walk the true BFS route start→key→exit and
+   freeze at a representative moment, so each frame is the game itself.
+   Oil is staged part-burned and no ghost is loaded, so the frames show
+   the same scenes a fresh player would meet. */
+function stageShot(name){
+  startLevel(name==='gate'||name==='win'?2:1,SEED0);
+  S.ghost=[]; S.trail=[];
+  const route=(a,b)=>pathTo(S.maze,bfs(S.maze,a[0],a[1]).prev,b[0],b[1]);
+  const toKey=route([1,1],[S.key.x,S.key.y]);
+  const toExit=route([S.key.x,S.key.y],[S.exit.x,S.exit.y]);
+  const walk=(path,frac)=>{const n=Math.max(1,Math.floor(path.length*frac));
+    for(let i=0;i<n;i++)reveal(path[i][0]+0.5,path[i][1]+0.5,4.6);
+    const [x,y]=path[n-1];S.px=x+0.5;S.py=y+0.5;return n;};
+  if(name==='title'){S.screen='title';walk(toKey,0.25);S.time=0;S.moves=0;S.oil=100;}
+  else if(name==='play'){
+    S.screen='play';S.moves=walk(toKey,0.55)+31;S.time=47.3;S.gemsGot=2;S.oil=68;
+    S.gems.slice(0,2).forEach(g=>g.taken=true);
+    S.msg='The map fills where your lantern has been.';S.msgT=9;
+  }else if(name==='gate'){
+    S.screen='play';walk(toKey,1);S.key.taken=true;S.hasKey=true;
+    S.moves=toKey.length+walk(toExit,0.97);S.time=96.4;S.gemsGot=4;S.oil=54;
+    S.gems.slice(0,4).forEach(g=>g.taken=true);
+    S.msg='Key in hand — the EXIT gate stands open.';S.msgT=9;
+  }else if(name==='win'){
+    S.screen='play';walk(toKey,1);S.key.taken=true;S.hasKey=true;
+    S.moves=toKey.length+walk(toExit,1);S.time=104.8;S.gemsGot=5;S.oil=41;
+    S.gems.slice(0,5).forEach(g=>g.taken=true);S.best[S.level]=S.time;
+    S.screen='win';
+  }
+  // park sentries on explored floor near (not on) the player for the frame
+  S.sentries.forEach((s,i)=>{const p=toKey[Math.max(0,toKey.length-6-i*7)]||[3,3];
+    s.x=p[0]+0.5;s.y=p[1]+0.5;s.path=[];});
+}
+
+/* ---------- boot + main loop ---------- */
+startLevel(1,SEED0);
+if(SHOT)stageShot(SHOT);
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now;
+  if(!SHOT)update(dt); else if(S.msgT>0&&S.screen==='play')S.msgT=9;
+  draw(now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
